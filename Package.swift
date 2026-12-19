@@ -14,17 +14,20 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(
-            url: "https://github.com/ml-explore/mlx-swift-lm",
-            from: "2.30.3"
-        )
+        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.1")),
+        .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "3.33.0", traits: []),
+        .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.2.1"))
     ],
     targets: [
         .target(
             name: "Chroma",
             dependencies: [
                 "chroma_swiftFFI",
-                .product(name: "MLXEmbedders", package: "mlx-swift-lm")
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers")
             ],
             path: "Chroma/Sources",
             swiftSettings: [

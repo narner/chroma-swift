@@ -110,6 +110,24 @@ struct EmbeddingsTests {
         }
     }
 
+    @Test
+    func mixedLengthsPreserveSingleEmbeddingsAcrossBatches() async throws {
+        let embedder = try await EmbedderTestEnvironment.shared()
+        let short = "London"
+        let long = "A train leaving from Edinburgh will arrive at London King's Cross."
+        let inputs = (0..<33).map { $0.isMultiple(of: 3) ? long : short }
+        let singleShort = try await embedder.embed(text: short)
+        let singleLong = try await embedder.embed(text: long)
+
+        let batch = try await embedder.embed(texts: inputs)
+        try #require(batch.count == inputs.count)
+        for (text, vector) in zip(inputs, batch) {
+            let expected = text == short ? singleShort : singleLong
+            try #require(vector.count == expected.count)
+            #expect(cosineSimilarity(vector, expected) > 0.999)
+        }
+    }
+
     // MARK: Semantic Similarity
 
     @Test

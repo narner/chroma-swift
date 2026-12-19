@@ -3,9 +3,10 @@
 // Integration with MLXEmbedders for text embedding generation
 
 import Foundation
+import Hub
 import MLX
 import MLXEmbedders
-import Hub
+import MLXLMCommon
 
 /// ChromaEmbedder provides a simplified interface for generating text embeddings
 /// compatible with Chroma vector database operations.
@@ -49,28 +50,13 @@ public class ChromaEmbedder {
             case .mixedbreadLarge: return 1024
             }
         }
-        
-        /// Convert to MLXEmbedders ModelConfiguration
-        internal var modelConfiguration: ModelConfiguration {
-            switch self {
-            case .bgeMicro: return .bge_micro
-            case .gteTiny: return .gte_tiny
-            case .miniLML6: return .minilm_l6
-            case .miniLML12: return .minilm_l12
-            case .bgeSmall: return .bge_small
-            case .bgeBase: return .bge_base
-            case .bgeLarge: return .bge_large
-            case .mixedbreadLarge: return .mixedbread_large
-            }
-        }
     }
     
     public let model: EmbeddingModel
     public let embeddingDimensions: Int
     
-    // ModelContainer actor manages the model loading and inference
-    private var modelContainer: ModelContainer?
-    internal var isInitialized = false
+    private var modelContainer: EmbedderModelContainer?
+    var isInitialized: Bool { modelContainer != nil }
     private let hubApi = HubApi()
 
     /// Initialize ChromaEmbedder with a specific model
@@ -84,23 +70,63 @@ public class ChromaEmbedder {
     /// - Throws: ChromaEmbedderError if model loading fails
     public func loadModel() async throws {
         do {
-            // Use MLXEmbedders.loadModelContainer like in the working example
-            modelContainer = try await MLXEmbedders.loadModelContainer(
-                hub: hubApi,
-                configuration: model.modelConfiguration
+            let directory = try await modelDirectory()
+            var context = try await EmbedderModelFactory.shared.load(
+                from: directory,
+                using: ChromaTokenizerLoader()
             )
-            isInitialized = true
+            if Self.needsLegacyPooling(in: directory) {
+                context = EmbedderModelContext(
+                    configuration: context.configuration,
+                    model: context.model,
+                    tokenizer: context.tokenizer,
+                    pooling: Pooling(strategy: context.model.poolingStrategy ?? .none)
+                )
+            }
+            modelContainer = EmbedderModelContainer(context: context)
         } catch {
             throw ChromaEmbedderError.modelLoadingFailed(model.displayName, error)
         }
     }
     
+    // MLX 2 fell back to the model's pooler if any flag was missing. Changing
+    // that choice would make new MiniLM queries incompatible with stored vectors.
+    private static func needsLegacyPooling(in directory: URL) -> Bool {
+        let url = directory.appending(path: "1_Pooling/config.json")
+        guard let data = try? Data(contentsOf: url),
+              let config = try? JSONSerialization.jsonObject(with: data, options: .json5Allowed) as? [String: Any]
+        else { return false }
+
+        let flags = ["pooling_mode_cls_token", "pooling_mode_mean_tokens",
+                     "pooling_mode_max_tokens", "pooling_mode_lasttoken"]
+        return flags.contains { config[$0] as? Bool == nil }
+    }
+
+    // Keep the HubApi snapshot location used by existing installations.
+    private func modelDirectory() async throws -> URL {
+        let repo = Hub.Repo(id: model.rawValue)
+        do {
+            return try await hubApi.snapshot(
+                from: repo,
+                matching: [
+                    "*.safetensors", "config.json", "1_Pooling/config.json",
+                    "tokenizer.json", "tokenizer_config.json", "chat_template.json", "chat_template.jinja"
+                ]
+            )
+        } catch Hub.HubClientError.authorizationRequired, Hub.HubClientError.downloadError,
+                Hub.HubClientError.networkError, is URLError {
+            // Hub can wrap a lost connection in downloadError. Validate the cached files before use.
+            try Task.checkCancellation()
+            return try await HubApi(useOfflineMode: true).snapshot(from: repo)
+        }
+    }
+
     /// Generate embeddings for a single text
     /// - Parameter text: The text to embed
     /// - Returns: Embedding as an array of floats compatible with Chroma
     /// - Throws: ChromaEmbedderError if embedding generation fails
     public func embed(text: String) async throws -> [Float] {
-        guard isInitialized, let container = modelContainer else {
+        guard let container = modelContainer else {
             throw ChromaEmbedderError.modelNotLoaded
         }
 
@@ -112,7 +138,7 @@ public class ChromaEmbedder {
     /// - Returns: 2D array of embeddings compatible with Chroma addDocuments/queryCollection
     /// - Throws: ChromaEmbedderError if embedding generation fails
     public func embed(texts: [String]) async throws -> [[Float]] {
-        guard isInitialized, let container = modelContainer else {
+        guard let container = modelContainer else {
             throw ChromaEmbedderError.modelNotLoaded
         }
 
@@ -132,13 +158,13 @@ public class ChromaEmbedder {
     }
 
     // Encode a single text using MLXEmbedders
-    private func encodeText(_ text: String, container: ModelContainer) async -> [Float] {
-        return await container.perform { model, tokenizer, pooling in
-            let tokens = tokenizer.encode(text: text)
+    private func encodeText(_ text: String, container: EmbedderModelContainer) async -> [Float] {
+        return await container.perform { context in
+            let tokens = context.tokenizer.encode(text: text)
             let input = MLXArray(tokens).expandedDimensions(axis: 0)
             let tokenTypes = MLXArray.zeros(like: input)
-            let output = pooling(
-                model(input, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: nil),
+            let output = context.pooling(
+                context.model(input, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: nil),
                 normalize: true
             )
             eval(output)
@@ -147,16 +173,16 @@ public class ChromaEmbedder {
     }
 
     // Encode a batch of texts with padding and attention masking
-    private func encodeBatch(_ texts: [String], container: ModelContainer) async -> [[Float]] {
-        return await container.perform { model, tokenizer, pooling in
-            let tokensList = texts.map { tokenizer.encode(text: $0) }
+    private func encodeBatch(_ texts: [String], container: EmbedderModelContainer) async -> [[Float]] {
+        return await container.perform { context in
+            let tokensList = texts.map { context.tokenizer.encode(text: $0) }
+            let padToken = context.tokenizer.eosTokenId ?? 0
             let maxLen = tokensList.map(\.count).max() ?? 0
 
             var padded = [[Int]]()
             var mask = [[Float]]()
             for tokens in tokensList {
                 let paddingCount = maxLen - tokens.count
-                let padToken = tokenizer.eosTokenId ?? 0
                 padded.append(tokens + Array(repeating: padToken, count: paddingCount))
                 mask.append(
                     Array(repeating: Float(1.0), count: tokens.count) +
@@ -168,8 +194,10 @@ public class ChromaEmbedder {
             let attentionMask = MLXArray(mask.flatMap { $0 }).reshaped(texts.count, maxLen)
 
             let tokenTypes = MLXArray.zeros(like: input)
-            let modelOutput = model(input, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: attentionMask)
-            let pooled = pooling(modelOutput, mask: attentionMask, normalize: true)
+            let modelOutput = context.model(
+                input, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: attentionMask
+            )
+            let pooled = context.pooling(modelOutput, mask: attentionMask, normalize: true)
             eval(pooled)
 
             // Extract individual embeddings from the batch
